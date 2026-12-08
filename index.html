@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dino Run</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: #f7f7f7; color: #535353;
+    font-family: "Courier New", Courier, monospace;
+    transition: background .6s, color .6s;
+    -webkit-user-select: none; user-select: none; touch-action: manipulation;
+  }
+  h1 { font-size: 1.1rem; margin: 0 0 12px; font-weight: 700; }
+  canvas { width: min(96vw, 800px); height: auto; display: block; }
+  p { margin: 12px 16px 0; font-size: .85rem; text-align: center; opacity: .8; }
+</style>
+</head>
+<body>
+  <h1>Dino Run</h1>
+  <canvas id="game" width="800" height="240"></canvas>
+  <p>Espace ou ↑ : sauter · ↓ : se baisser · Sur mobile : touche en haut pour sauter, en bas pour se baisser</p>
+
+<script>
+(() => {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height, GY = 190; // GY = hauteur du sol
+
+  // --- Meilleur score (sauvegardé dans le navigateur) ---
+  const KEY = "dino_best_score";
+  const loadBest = () => { try { return parseInt(localStorage.getItem(KEY)) || 0; } catch (e) { return 0; } };
+  const saveBest = (v) => { try { localStorage.setItem(KEY, String(v)); } catch (e) {} };
+  let best = loadBest();
+
+  // --- Niveaux : une palette par niveau ---
+  const PALETTES = [
+    ["#f7f7f7", "#535353"], ["#fdf3e0", "#7a4a1d"], ["#e6f2ec", "#1f5a45"],
+    ["#e8eefb", "#27407a"], ["#2b2b2b", "#e8e8e8"], ["#2a1f3d", "#f2d57e"]
+  ];
+  const POINTS_PER_LEVEL = 150;
+  const MAX_LEVEL = 10;
+
+  let state, dino, obstacles, score, level, speed, frame, sinceSpawn, nextGap, banner, newRecord, overAt, last;
+
+  function reset() {
+    state = "ready";
+    dino = { x: 50, y: GY - 44, vy: 0, w: 40, h: 44, duck: false, onGround: true };
+    obstacles = []; score = 0; level = 1; speed = 6; frame = 0;
+    sinceSpawn = 0; nextGap = 400; banner = 0; newRecord = false; overAt = 0;
+    applyPalette();
+  }
+
+  function applyPalette() {
+    const [bg, fg] = PALETTES[(level - 1) % PALETTES.length];
+    document.body.style.background = bg;
+    document.body.style.color = fg;
+  }
+  const colors = () => PALETTES[(level - 1) % PALETTES.length];
+
+  // --- Entrées ---
+  function jump() {
+    if (state === "ready") { state = "run"; }
+    if (state === "run" && dino.onGround && !dino.duck) { dino.vy = -12.5; dino.onGround = false; }
+  }
+  function press() {
+    if (state === "over") { if (performance.now() - overAt > 400) { reset(); state = "run"; jump(); } return; }
+    jump();
+  }
+  addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); press(); }
+    if (e.code === "ArrowDown") { e.preventDefault(); dino.duck = true; if (!dino.onGround) dino.vy += 4; }
+  });
+  addEventListener("keyup", (e) => { if (e.code === "ArrowDown") dino.duck = false; });
+  canvas.addEventListener("touchstart", (e) => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    const lower = (e.touches[0].clientY - r.top) > r.height * 0.6;
+    if (lower && state === "run") dino.duck = true; else press();
+  }, { passive: false });
+  canvas.addEventListener("touchend", () => { dino.duck = false; });
+  canvas.addEventListener("mousedown", press);
+
+  // --- Obstacles ---
+  function spawn() {
+    const canBird = level >= 3 && Math.random() < 0.3;
+    if (canBird) {
+      const low = Math.random() < 0.5; // bas : sauter, milieu : se baisser
+      const y = low ? GY - 34 : GY - 62;
+      obstacles.push({ type: "bird", x: W + 10, y, w: 40, h: 28 });
+    } else {
+      const n = 1 + Math.floor(Math.random() * Math.min(3, 1 + level / 3));
+      const h = 34 + Math.floor(Math.random() * 18);
+      obstacles.push({ type: "cactus", x: W + 10, y: GY - h, w: 18 * n + 4 * (n - 1), h, n });
+    }
+    sinceSpawn = 0;
+    nextGap = speed * 38 + Math.random() * 220;
+  }
+
+  function hitbox(o) { return { x: o.x + 4, y: o.y + 4, w: o.w - 8, h: o.h - 8 }; }
+  function collide(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  // --- Mise à jour ---
+  function update(dt) {
+    if (state !== "run") return;
+    frame += dt;
+
+    // Dino
+    dino.h = dino.duck && dino.onGround ? 26 : 44;
+    dino.w = dino.duck && dino.onGround ? 54 : 40;
+    if (!dino.onGround) {
+      dino.vy += 0.7 * dt;
+      dino.y += dino.vy * dt;
+      if (dino.y >= GY - dino.h) { dino.y = GY - dino.h; dino.vy = 0; dino.onGround = true; }
+    } else {
+      dino.y = GY - dino.h;
+    }
+
+    // Score et niveau
+    score += speed * dt * 0.025;
+    const newLevel = Math.min(MAX_LEVEL, 1 + Math.floor(score / POINTS_PER_LEVEL));
+    if (newLevel !== level) { level = newLevel; banner = 100; applyPalette(); }
+    speed = 6 + (level - 1) * 0.8;
+    if (banner > 0) banner -= dt;
+
+    // Obstacles
+    sinceSpawn += speed * dt;
+    if (sinceSpawn > nextGap) spawn();
+    obstacles.forEach(o => o.x -= speed * dt);
+    obstacles = obstacles.filter(o => o.x + o.w > -10);
+
+    const d = { x: dino.x + 5, y: dino.y + 4, w: dino.w - 10, h: dino.h - 6 };
+    if (obstacles.some(o => collide(d, hitbox(o)))) gameOver();
+  }
+
+  function gameOver() {
+    state = "over"; overAt = performance.now();
+    const s = Math.floor(score);
+    if (s > best) { best = s; newRecord = true; saveBest(best); }
+  }
+
+  // --- Dessin ---
+  const pad = (n) => String(n).padStart(5, "0");
+
+  function drawDino() {
+    const [bg, fg] = colors();
+    const { x, y } = dino;
+    ctx.fillStyle = fg;
+    const step = Math.floor(frame / 6) % 2;
+    if (dino.duck && dino.onGround) {
+      ctx.fillRect(x + 6, y + 4, 40, 16);
+      ctx.fillRect(x + 34, y, 20, 14);
+      ctx.fillRect(x, y + 6, 8, 8);
+      ctx.fillRect(x + 12, y + 20, 7, step ? 6 : 3);
+      ctx.fillRect(x + 28, y + 20, 7, step ? 3 : 6);
+      ctx.fillStyle = bg; ctx.fillRect(x + 46, y + 3, 4, 4);
+    } else {
+      ctx.fillRect(x + 8, y + 14, 24, 20);
+      ctx.fillRect(x + 18, y, 22, 18);
+      ctx.fillRect(x, y + 18, 10, 8);
+      ctx.fillRect(x + 30, y + 24, 6, 4);
+      const air = !dino.onGround;
+      ctx.fillRect(x + 10, y + 34, 7, air ? 10 : (step ? 10 : 6));
+      ctx.fillRect(x + 22, y + 34, 7, air ? 10 : (step ? 6 : 10));
+      ctx.fillStyle = bg; ctx.fillRect(x + 32, y + 4, 4, 4);
+    }
+  }
+
+  function drawObstacle(o) {
+    const [, fg] = colors();
+    ctx.fillStyle = fg;
+    if (o.type === "cactus") {
+      for (let i = 0; i < o.n; i++) {
+        const cx = o.x + i * 22;
+        const hh = o.h - (i % 2) * 8;
+        ctx.fillRect(cx + 6, o.y + (o.h - hh), 6, hh);
+        ctx.fillRect(cx, o.y + (o.h - hh) + 10, 6, 4);
+        ctx.fillRect(cx, o.y + (o.h - hh) + 6, 4, 8);
+        ctx.fillRect(cx + 12, o.y + (o.h - hh) + 14, 6, 4);
+        ctx.fillRect(cx + 14, o.y + (o.h - hh) + 8, 4, 10);
+      }
+    } else {
+      const wing = Math.floor(frame / 8) % 2;
+      ctx.fillRect(o.x + 8, o.y + 10, 26, 10);
+      ctx.fillRect(o.x, o.y + 12, 10, 4);
+      ctx.fillRect(o.x + 30, o.y + 8, 10, 8);
+      ctx.fillRect(o.x + 14, wing ? o.y : o.y + 18, 12, 10);
+    }
+  }
+
+  function draw() {
+    const [bg, fg] = colors();
+    ctx.clearRect(0, 0, W, H);
+
+    // Sol
+    ctx.fillStyle = fg;
+    ctx.fillRect(0, GY, W, 2);
+    for (let i = 0; i < 12; i++) {
+      const gx = ((i * 97 - frame * speed * 0.9) % (W + 40) + (W + 40)) % (W + 40) - 20;
+      ctx.fillRect(gx, GY + 8 + (i % 3) * 6, 10 + (i % 4) * 4, 2);
+    }
+
+    obstacles.forEach(drawObstacle);
+    drawDino();
+
+    // Score
+    ctx.fillStyle = fg;
+    ctx.font = "bold 18px 'Courier New', monospace";
+    ctx.textAlign = "right";
+    ctx.fillText("Meilleur " + pad(best) + "   " + pad(Math.floor(score)), W - 16, 28);
+    ctx.textAlign = "left";
+    ctx.fillText("Niveau " + level, 16, 28);
+
+    ctx.textAlign = "center";
+    if (state === "ready") {
+      ctx.font = "bold 20px 'Courier New', monospace";
+      ctx.fillText("Appuie sur Espace pour commencer", W / 2, 100);
+    }
+    if (banner > 0 && state === "run") {
+      ctx.font = "bold 28px 'Courier New', monospace";
+      ctx.fillText("Niveau " + level + " !", W / 2, 90);
+    }
+    if (state === "over") {
+      ctx.font = "bold 28px 'Courier New', monospace";
+      ctx.fillText("Game over", W / 2, 80);
+      ctx.font = "16px 'Courier New', monospace";
+      ctx.fillText(newRecord ? "Nouveau record : " + best : "Score : " + Math.floor(score), W / 2, 106);
+      ctx.fillText("Espace pour rejouer", W / 2, 130);
+    }
+  }
+
+  function loop(ts) {
+    if (!last) last = ts;
+    const dt = Math.min(2.5, (ts - last) / 16.67);
+    last = ts;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
